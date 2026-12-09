@@ -1,0 +1,697 @@
+// MyWork Desk HRMS - Prisma schema (MySQL 8)
+// Existing tables from the single-user version are KEPT (users, employee_profiles, attendance, ...)
+// and extended. See prisma/migrations/20261118000000_hrms_upgrade for the upgrade path.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────── Accounts, roles, sessions ─────────────────────────
+
+model User {
+  id                 Int       @id @default(autoincrement())
+  email              String    @unique @db.VarChar(120)
+  passwordHash       String    @map("password_hash") @db.VarChar(100)
+  role               String    @default("EMPLOYEE") @db.VarChar(15) // SUPER_ADMIN | HR | EMPLOYEE
+  isActive           Boolean   @default(true) @map("is_active")
+  isDemo             Boolean   @default(false) @map("is_demo")
+  mustChangePassword Boolean   @default(false) @map("must_change_password")
+  failedLogins       Int       @default(0) @map("failed_logins")
+  lockedUntil        DateTime? @map("locked_until")
+  twoFactorEnabled   Boolean   @default(false) @map("two_factor_enabled")
+  twoFactorSecretEnc String?   @map("two_factor_secret_enc") @db.VarChar(255)
+  tokenVersion       Int       @default(0) @map("token_version")
+  notifyPrefs        String?   @map("notify_prefs") @db.Text
+  passwordChangedAt  DateTime? @map("password_changed_at")
+  lastLoginAt        DateTime? @map("last_login_at")
+  deletedAt          DateTime? @map("deleted_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  profile        EmployeeProfile?
+  permissions    HrPermission[]
+  sessions       Session[]
+  attendance     Attendance[]
+  adjustments    AttendanceAdjustment[]
+  corrections    AttendanceCorrection[]
+  leaves         LeaveRequest[]
+  salarySettings SalarySetting[]
+  revisions      SalaryRevision[]
+  payrollItems   PayrollItem[]
+  records        SalaryRecord[]
+  payments       SalaryPayment[]
+  documents      Document[]
+  workLogs       WorkLog[]
+  notifications  Notification[]
+  changeRequests ProfileChangeRequest[]
+  quotaOverrides LeaveQuotaOverride[]
+
+  @@index([role, isActive])
+  @@map("users")
+}
+
+model HrPermission {
+  id         Int      @id @default(autoincrement())
+  userId     Int      @map("user_id")
+  permission String   @db.VarChar(50)
+  grantedBy  Int?     @map("granted_by")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, permission])
+  @@map("hr_permissions")
+}
+
+model Session {
+  id              String    @id @db.VarChar(36)
+  userId          Int       @map("user_id")
+  refreshHash     String    @map("refresh_hash") @db.VarChar(64)
+  prevRefreshHash String?   @map("prev_refresh_hash") @db.VarChar(64)
+  userAgent       String?   @map("user_agent") @db.VarChar(255)
+  ip              String?   @db.VarChar(64)
+  createdAt       DateTime  @default(now()) @map("created_at")
+  lastUsedAt      DateTime  @default(now()) @map("last_used_at")
+  expiresAt       DateTime  @map("expires_at")
+  revokedAt       DateTime? @map("revoked_at")
+  revokeReason    String?   @map("revoke_reason") @db.VarChar(60)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([refreshHash])
+  @@map("sessions")
+}
+
+model PasswordReset {
+  id        Int       @id @default(autoincrement())
+  userId    Int       @map("user_id")
+  tokenHash String    @unique @map("token_hash") @db.VarChar(64)
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@map("password_resets")
+}
+
+// ───────────────────────── Organisation ─────────────────────────
+
+model Department {
+  id        Int       @id @default(autoincrement())
+  name      String    @unique @db.VarChar(100)
+  code      String?   @db.VarChar(20)
+  isActive  Boolean   @default(true) @map("is_active")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  designations Designation[]
+  profiles     EmployeeProfile[]
+
+  @@map("departments")
+}
+
+model Designation {
+  id           Int      @id @default(autoincrement())
+  name         String   @db.VarChar(100)
+  departmentId Int?     @map("department_id")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  department Department?       @relation(fields: [departmentId], references: [id])
+  profiles   EmployeeProfile[]
+
+  @@unique([name, departmentId])
+  @@map("designations")
+}
+
+model Shift {
+  id            Int      @id @default(autoincrement())
+  name          String   @unique @db.VarChar(60)
+  officeStart   String   @map("office_start") @db.VarChar(5)
+  officeEnd     String   @map("office_end") @db.VarChar(5)
+  lateThreshold String   @map("late_threshold") @db.VarChar(5)
+  isActive      Boolean  @default(true) @map("is_active")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  profiles EmployeeProfile[]
+
+  @@map("shifts")
+}
+
+model EmployeeProfile {
+  id             Int      @id @default(autoincrement())
+  userId         Int      @unique @map("user_id")
+  employeeCode   String?  @unique @map("employee_code") @db.VarChar(20)
+  name           String   @db.VarChar(100)
+  company        String   @default("") @db.VarChar(150)
+  monthlySalary  Int      @default(0) @map("monthly_salary") // cached current gross; source of truth = salary_revisions
+  officeStart    String   @default("09:30") @map("office_start") @db.VarChar(5)
+  officeEnd      String   @default("18:30") @map("office_end") @db.VarChar(5)
+  lateThreshold  String   @default("09:45") @map("late_threshold") @db.VarChar(5)
+  lateAllowance  Int      @default(3) @map("late_allowance")
+  weekOffDays    String   @default("0") @map("week_off_days") @db.VarChar(20)
+  salaryMethod   String   @default("FIXED_30") @map("salary_method") @db.VarChar(20) // FIXED_30 | CALENDAR | WORKING_DAYS
+  paidLeaveQuota Int      @default(12) @map("paid_leave_quota")
+  autoLockMin    Int      @default(5) @map("auto_lock_min")
+  // HRMS fields
+  departmentId   Int?     @map("department_id")
+  designationId  Int?     @map("designation_id")
+  shiftId        Int?     @map("shift_id")
+  managerId      Int?     @map("manager_id") // user id of reporting manager
+  employmentType String   @default("FULL_TIME") @map("employment_type") @db.VarChar(20)
+  workLocation   String?  @map("work_location") @db.VarChar(100)
+  joinDate       DateTime? @map("join_date") @db.Date
+  exitDate       DateTime? @map("exit_date") @db.Date
+  phone          String?  @db.VarChar(20)
+  address        String?  @db.VarChar(500)
+  dob            DateTime? @db.Date
+  emergencyName  String?  @map("emergency_name") @db.VarChar(100)
+  emergencyPhone String?  @map("emergency_phone") @db.VarChar(20)
+  bankName       String?  @map("bank_name") @db.VarChar(100)
+  bankAccountEnc String?  @map("bank_account_enc") @db.VarChar(255) // AES-256-GCM encrypted
+  ifsc           String?  @db.VarChar(20)
+  panEnc         String?  @map("pan_enc") @db.VarChar(255)         // AES-256-GCM encrypted
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  department  Department?  @relation(fields: [departmentId], references: [id])
+  designation Designation? @relation(fields: [designationId], references: [id])
+  shift       Shift?       @relation(fields: [shiftId], references: [id])
+
+  @@index([departmentId])
+  @@map("employee_profiles")
+}
+
+// History of department / designation / manager / employment changes (employee history)
+model EmploymentHistory {
+  id          Int      @id @default(autoincrement())
+  userId      Int      @map("user_id")
+  field       String   @db.VarChar(30)
+  oldValue    String?  @map("old_value") @db.VarChar(150)
+  newValue    String?  @map("new_value") @db.VarChar(150)
+  effectiveOn DateTime @map("effective_on") @db.Date
+  changedById Int?     @map("changed_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([userId, createdAt])
+  @@map("employment_history")
+}
+
+// Employee asks HR to change a restricted field (HR approves/rejects)
+model ProfileChangeRequest {
+  id           Int       @id @default(autoincrement())
+  userId       Int       @map("user_id")
+  field        String    @db.VarChar(40)
+  newValue     String    @map("new_value") @db.VarChar(500)
+  reason       String?   @db.VarChar(500)
+  status       String    @default("PENDING") @db.VarChar(12)
+  reviewedById Int?      @map("reviewed_by_id")
+  reviewNote   String?   @map("review_note") @db.VarChar(500)
+  reviewedAt   DateTime? @map("reviewed_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@map("profile_change_requests")
+}
+
+model CompanySetting {
+  key       String   @id @db.VarChar(60)
+  value     String   @db.LongText
+  updatedBy Int?     @map("updated_by")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("company_settings")
+}
+
+// ───────────────────────── Attendance ─────────────────────────
+
+model Attendance {
+  id        Int       @id @default(autoincrement())
+  userId    Int       @map("user_id")
+  date      DateTime  @db.Date
+  checkIn   DateTime? @map("check_in")
+  checkOut  DateTime? @map("check_out")
+  status    String    @db.VarChar(20)
+  isLate    Boolean   @default(false) @map("is_late")
+  lateCount Int       @default(0) @map("late_count")
+  note      String?   @db.VarChar(500)
+  leaveId   Int?      @map("leave_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, date])
+  @@index([userId, status])
+  @@index([date])
+  @@map("attendance")
+}
+
+model AttendanceAdjustment {
+  id          Int       @id @default(autoincrement())
+  userId      Int       @map("user_id")
+  date        DateTime  @db.Date
+  oldStatus   String?   @map("old_status") @db.VarChar(20)
+  newStatus   String    @map("new_status") @db.VarChar(20)
+  oldIn       DateTime? @map("old_in")
+  newIn       DateTime? @map("new_in")
+  oldOut      DateTime? @map("old_out")
+  newOut      DateTime? @map("new_out")
+  reason      String    @db.VarChar(500)
+  changedById Int?      @map("changed_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, date])
+  @@map("attendance_adjustments")
+}
+
+model AttendanceCorrection {
+  id              Int       @id @default(autoincrement())
+  userId          Int       @map("user_id")
+  date            DateTime  @db.Date
+  requestedStatus String    @map("requested_status") @db.VarChar(20)
+  requestedIn     String?   @map("requested_in") @db.VarChar(5)
+  requestedOut    String?   @map("requested_out") @db.VarChar(5)
+  reason          String    @db.VarChar(500)
+  status          String    @default("PENDING") @db.VarChar(12)
+  reviewedById    Int?      @map("reviewed_by_id")
+  reviewNote      String?   @map("review_note") @db.VarChar(500)
+  reviewedAt      DateTime? @map("reviewed_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([status])
+  @@map("attendance_corrections")
+}
+
+model Holiday {
+  id          Int      @id @default(autoincrement())
+  userId      Int?     @map("user_id") // creator (company-wide holiday)
+  isDemo      Boolean  @default(false) @map("is_demo")
+  name        String   @db.VarChar(120)
+  date        DateTime @db.Date
+  description String?  @db.VarChar(500)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@unique([date, isDemo])
+  @@map("holidays")
+}
+
+// ───────────────────────── Leave ─────────────────────────
+
+model LeaveType {
+  id           Int      @id @default(autoincrement())
+  name         String   @unique @db.VarChar(40)
+  isPaid       Boolean  @default(true) @map("is_paid")
+  annualQuota  Int      @default(0) @map("annual_quota")  // 0 = no quota limit (e.g. unpaid)
+  carryForward Int      @default(0) @map("carry_forward") // max days carried to next year
+  allowHalfDay Boolean  @default(true) @map("allow_half_day")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  overrides LeaveQuotaOverride[]
+
+  @@map("leave_types")
+}
+
+model LeaveQuotaOverride {
+  id          Int @id @default(autoincrement())
+  userId      Int @map("user_id")
+  leaveTypeId Int @map("leave_type_id")
+  year        Int
+  quota       Int
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  leaveType LeaveType @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, leaveTypeId, year])
+  @@map("leave_quota_overrides")
+}
+
+model LeaveRequest {
+  id              Int       @id @default(autoincrement())
+  userId          Int       @map("user_id")
+  startDate       DateTime  @map("start_date") @db.Date
+  endDate         DateTime  @map("end_date") @db.Date
+  dayType         String    @default("FULL") @map("day_type") @db.VarChar(10)
+  category        String    @db.VarChar(40)
+  isPaid          Boolean   @default(true) @map("is_paid")
+  reason          String    @db.VarChar(500)
+  status          String    @default("PENDING") @db.VarChar(15)
+  applicationDate DateTime  @default(now()) @map("application_date") @db.Date
+  appliedById     Int?      @map("applied_by_id")
+  reviewedById    Int?      @map("reviewed_by_id")
+  reviewNote      String?   @map("review_note") @db.VarChar(500)
+  reviewedAt      DateTime? @map("reviewed_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([status])
+  @@map("leave_requests")
+}
+
+// ───────────────────────── Salary & payroll ─────────────────────────
+
+// Legacy table: kept so old data is preserved. Still written by nothing new; migrated into payroll_items.
+model SalarySetting {
+  id            Int      @id @default(autoincrement())
+  userId        Int      @map("user_id")
+  monthlySalary Int      @map("monthly_salary")
+  method        String   @db.VarChar(20)
+  effectiveFrom DateTime @map("effective_from") @db.Date
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, effectiveFrom])
+  @@map("salary_settings")
+}
+
+// Legacy finalized snapshots (kept; copied into payroll_items by the migration)
+model SalaryRecord {
+  id               Int      @id @default(autoincrement())
+  userId           Int      @map("user_id")
+  month            String   @db.VarChar(7)
+  baseSalary       Int      @map("base_salary")
+  method           String   @db.VarChar(20)
+  divisor          Int
+  perDay           Float    @map("per_day")
+  deductionAmount  Int      @map("deduction_amount")
+  adjustment       Int      @default(0)
+  adjustmentReason String?  @map("adjustment_reason") @db.VarChar(300)
+  expectedNet      Int      @map("expected_net")
+  breakdown        Json
+  finalizedAt      DateTime @default(now()) @map("finalized_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, month])
+  @@map("salary_records")
+}
+
+// Company-level list of salary components (HR can add more)
+model SalaryComponent {
+  id        Int      @id @default(autoincrement())
+  code      String   @unique @db.VarChar(30)
+  name      String   @db.VarChar(80)
+  type      String   @db.VarChar(10) // EARNING | DEDUCTION
+  isActive  Boolean  @default(true) @map("is_active")
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("salary_components")
+}
+
+// Effective-dated salary structure. `components` is JSON text:
+// [{code,name,type:"EARNING"|"DEDUCTION",amount?,rule?:"PF"|"ESI"|"PT"}]
+model SalaryRevision {
+  id            Int       @id @default(autoincrement())
+  userId        Int       @map("user_id")
+  effectiveFrom DateTime  @map("effective_from") @db.Date
+  monthlyGross  Int       @map("monthly_gross")
+  components    String    @db.LongText
+  method        String?   @db.VarChar(20)
+  reason        String    @db.VarChar(500)
+  status        String    @default("APPROVED") @db.VarChar(12) // PENDING | APPROVED | REJECTED
+  createdById   Int       @map("created_by_id")
+  approvedById  Int?      @map("approved_by_id")
+  approvedAt    DateTime? @map("approved_at")
+  previousGross Int?      @map("previous_gross")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, effectiveFrom])
+  @@map("salary_revisions")
+}
+
+// Workflow: DRAFT -> HR_REVIEW -> APPROVED -> FINALIZED -> PAYMENT_RECORDED -> PUBLISHED (SUPERSEDED when revised)
+model PayrollRun {
+  id            Int       @id @default(autoincrement())
+  month         String    @db.VarChar(7)
+  version       Int       @default(1)
+  status        String    @default("DRAFT") @db.VarChar(20)
+  isDemo        Boolean   @default(false) @map("is_demo")
+  revisionNote  String?   @map("revision_note") @db.VarChar(500)
+  createdById   Int       @map("created_by_id")
+  submittedById Int?      @map("submitted_by_id")
+  approvedById  Int?      @map("approved_by_id")
+  finalizedById Int?      @map("finalized_by_id")
+  publishedById Int?      @map("published_by_id")
+  submittedAt   DateTime? @map("submitted_at")
+  approvedAt    DateTime? @map("approved_at")
+  finalizedAt   DateTime? @map("finalized_at")
+  publishedAt   DateTime? @map("published_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  items PayrollItem[]
+
+  @@unique([month, version, isDemo])
+  @@map("payroll_runs")
+}
+
+model PayrollItem {
+  id               Int      @id @default(autoincrement())
+  runId            Int      @map("run_id")
+  userId           Int      @map("user_id")
+  month            String   @db.VarChar(7)
+  version          Int      @default(1)
+  gross            Int
+  totalDeductions  Int      @map("total_deductions")
+  net              Int
+  snapshot         String   @db.LongText // JSON: earnings, deductions, attendance, settings used
+  adjustments      String?  @db.Text     // JSON: manual adjustments [{type,label,amount,reason}]
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  run     PayrollRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  user    User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  payslip Payslip?
+
+  @@unique([runId, userId])
+  @@index([userId, month])
+  @@map("payroll_items")
+}
+
+model Payslip {
+  id            Int       @id @default(autoincrement())
+  itemId        Int       @unique @map("item_id")
+  userId        Int       @map("user_id")
+  month         String    @db.VarChar(7)
+  payslipNo     String    @unique @map("payslip_no") @db.VarChar(40)
+  version       Int       @default(1)
+  superseded    Boolean   @default(false)
+  publishedAt   DateTime  @map("published_at")
+  publishedById Int       @map("published_by_id")
+
+  item PayrollItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([userId, month])
+  @@map("payslips")
+}
+
+model SalaryPayment {
+  id           Int      @id @default(autoincrement())
+  userId       Int      @map("user_id")
+  month        String   @db.VarChar(7)
+  amount       Int
+  paidOn       DateTime @map("paid_on") @db.Date
+  note         String?  @db.VarChar(300)
+  mode         String?  @db.VarChar(20)
+  reference    String?  @db.VarChar(80)
+  recordedById Int?     @map("recorded_by_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, month])
+  @@map("salary_payments")
+}
+
+// ───────────────────────── Documents & work logs ─────────────────────────
+
+model Document {
+  id           Int       @id @default(autoincrement())
+  userId       Int       @map("user_id") // the employee the document belongs to
+  category     String    @db.VarChar(40)
+  title        String    @db.VarChar(150)
+  description  String?   @db.VarChar(500)
+  originalName String    @map("original_name") @db.VarChar(255)
+  storedName   String    @map("stored_name") @db.VarChar(100)
+  mimeType     String    @map("mime_type") @db.VarChar(100)
+  size         Int
+  uploadedById Int?      @map("uploaded_by_id")
+  hrOnly       Boolean   @default(false) @map("hr_only")
+  expiryDate   DateTime? @map("expiry_date") @db.Date
+  scanStatus   String    @default("NOT_SCANNED") @map("scan_status") @db.VarChar(15)
+  updateRequest String?  @map("update_request") @db.VarChar(500)
+  deletedAt    DateTime? @map("deleted_at")
+  uploadedAt   DateTime  @default(now()) @map("uploaded_at")
+
+  user     User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  versions DocumentVersion[]
+
+  @@index([userId, category])
+  @@index([expiryDate])
+  @@map("documents")
+}
+
+// Previous files of a replaced document
+model DocumentVersion {
+  id           Int      @id @default(autoincrement())
+  documentId   Int      @map("document_id")
+  originalName String   @map("original_name") @db.VarChar(255)
+  storedName   String   @map("stored_name") @db.VarChar(100)
+  mimeType     String   @map("mime_type") @db.VarChar(100)
+  size         Int
+  uploadedById Int?     @map("uploaded_by_id")
+  uploadedAt   DateTime @map("uploaded_at")
+  replacedAt   DateTime @default(now()) @map("replaced_at")
+  replacedById Int?     @map("replaced_by_id")
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId])
+  @@map("document_versions")
+}
+
+model WorkLog {
+  id           Int       @id @default(autoincrement())
+  userId       Int       @map("user_id")
+  workDate     DateTime  @map("work_date") @db.Date
+  title        String    @db.VarChar(150)
+  description  String?   @db.Text
+  startTime    String?   @map("start_time") @db.VarChar(5)
+  endTime      String?   @map("end_time") @db.VarChar(5)
+  status       String    @default("PENDING") @db.VarChar(15)
+  notes        String?   @db.VarChar(500)
+  reviewStatus String    @default("NOT_REVIEWED") @map("review_status") @db.VarChar(15)
+  reviewNote   String?   @map("review_note") @db.VarChar(500)
+  reviewedById Int?      @map("reviewed_by_id")
+  reviewedAt   DateTime? @map("reviewed_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, workDate])
+  @@map("work_logs")
+}
+
+// ───────────────────────── Notifications ─────────────────────────
+
+model Notification {
+  id        Int       @id @default(autoincrement())
+  userId    Int       @map("user_id")
+  type      String    @db.VarChar(40)
+  title     String    @db.VarChar(150)
+  body      String?   @db.VarChar(500)
+  link      String?   @db.VarChar(200)
+  readAt    DateTime? @map("read_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+model Announcement {
+  id          Int       @id @default(autoincrement())
+  title       String    @db.VarChar(150)
+  body        String    @db.Text
+  isDemo      Boolean   @default(false) @map("is_demo")
+  createdById Int       @map("created_by_id")
+  expiresAt   DateTime? @map("expires_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@map("announcements")
+}
+
+// ───────────────────────── Audit & security (append-only) ─────────────────────────
+
+model AuditLog {
+  id          Int      @id @default(autoincrement())
+  auditId     String   @unique @map("audit_id") @db.VarChar(36)
+  action      String   @db.VarChar(60)
+  module      String   @db.VarChar(30)
+  targetId    Int?     @map("target_id")
+  targetCode  String?  @map("target_code") @db.VarChar(20)
+  targetName  String?  @map("target_name") @db.VarChar(100)
+  previous    String?  @map("previous_value") @db.LongText
+  next        String?  @map("new_value") @db.LongText
+  actorId     Int?     @map("actor_id")
+  actorName   String   @map("actor_name") @db.VarChar(100)
+  actorRole   String   @map("actor_role") @db.VarChar(15)
+  occurredAt  DateTime @map("occurred_at")
+  timezone    String   @db.VarChar(40)
+  reason      String?  @db.VarChar(500)
+  ip          String?  @db.VarChar(64)
+  requestId   String?  @map("request_id") @db.VarChar(36)
+  isDemo      Boolean  @default(false) @map("is_demo")
+  seq         Int      @unique
+  prevHash    String   @map("prev_hash") @db.VarChar(64)
+  hash        String   @db.VarChar(64)
+
+  @@index([targetId, occurredAt])
+  @@index([actorId, occurredAt])
+  @@index([module, occurredAt])
+  @@map("audit_logs")
+}
+
+// Single-row table that serialises the audit hash chain (row lock inside the business transaction)
+model AuditHead {
+  id       Int    @id
+  lastSeq  Int    @default(0) @map("last_seq")
+  lastHash String @default("GENESIS") @map("last_hash") @db.VarChar(64)
+
+  @@map("audit_head")
+}
+
+model SecurityLog {
+  id        Int      @id @default(autoincrement())
+  eventType String   @map("event_type") @db.VarChar(40)
+  severity  String   @default("INFO") @db.VarChar(10)
+  userId    Int?     @map("user_id")
+  email     String?  @db.VarChar(120)
+  ip        String?  @db.VarChar(64)
+  userAgent String?  @map("user_agent") @db.VarChar(255)
+  details   String?  @db.Text
+  requestId String?  @map("request_id") @db.VarChar(36)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([eventType, createdAt])
+  @@index([userId, createdAt])
+  @@map("security_logs")
+}
+
+model BackupRecord {
+  id          Int      @id @default(autoincrement())
+  fileName    String?  @map("file_name") @db.VarChar(120)
+  size        Int?
+  sha256      String?  @db.VarChar(64)
+  trigger     String   @db.VarChar(12) // MANUAL | SCHEDULED | PRE_RESTORE
+  status      String   @db.VarChar(10) // SUCCESS | FAILED
+  error       String?  @db.VarChar(500)
+  createdById Int?     @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@map("backup_records")
+}

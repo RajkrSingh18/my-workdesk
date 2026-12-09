@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
+.DS_Store
+# runtime data – never commit
+server/storage/
+server/backups/
+*.enc
+*.sql.gz
